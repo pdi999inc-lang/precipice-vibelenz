@@ -584,11 +584,16 @@ async def analyze_screenshots(
         _ocr_ms = int((time.time() - _ocr_started) * 1000)
       except Exception as e:
         err_str = str(e)
-        # [OCR-3] Quality gate fires when mean word confidence is too low — this is a
-        # recoverable user-side issue (dark screenshot, heavy redaction, low resolution),
-        # not a system failure. Return 422 with actionable guidance instead of 503.
-        is_quality_gate = "OCR quality too low" in err_str
-        logger.error(f"[{request_id}] OCR {'quality gate' if is_quality_gate else 'failure'}: {err_str}")
+        # The 422 quality-gate branch that stood here has been removed. It keyed on the
+        # string "OCR quality too low", which only the deleted pytesseract [V3] gate ever
+        # raised, so after 2026-11-29 it was unreachable. Nothing is lost: a genuinely
+        # unreadable image now returns "" from the vision path rather than raising, and the
+        # MIN_OCR_CHARS guard below answers it with the same actionable guidance.
+        #
+        # So reaching this handler now means one thing - extraction could not be performed
+        # at all - and the message says so instead of "System blocked", which told the user
+        # nothing and implied they had done something wrong.
+        logger.error(f"[{request_id}] OCR failure: {err_str}")
         write_audit_record(
             request_id=request_id,
             timestamp_start=timestamp_start,
@@ -596,29 +601,17 @@ async def analyze_screenshots(
             ocr_char_count=0,
             result={},
             degraded=True,
-            error=f"OCR {'quality_gate' if is_quality_gate else 'failure'}: {err_str}",
+            error=f"OCR failure: {err_str}",
         )
-        if is_quality_gate:
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "request_id": request_id,
-                    "timestamp": ts,
-                    "error": "low_ocr_quality",
-                    "message": (
-                        "We had trouble reading your screenshot clearly. "
-                        "Try cropping just the message thread, increasing screen brightness, "
-                        "or taking the screenshot in light mode before uploading."
-                    ),
-                    "degraded": True,
-                    "degradation_state": DegradationState.FAIL_CLOSED.value,
-                },
-            )
         return JSONResponse(
             status_code=503,
             content={
                 "error": "fail_closed",
-                "reason": "OCR processing failed. System blocked.",
+                "reason": (
+                    "We could not read your screenshots just now. This is a fault on our "
+                    "side, not a problem with your images, and nothing was analysed. "
+                    "Please try again in a few minutes."
+                ),
                 "request_id": request_id,
                 "degradation_state": DegradationState.FAIL_CLOSED.value,
             },

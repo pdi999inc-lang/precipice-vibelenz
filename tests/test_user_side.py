@@ -57,14 +57,46 @@ def test_mix_prompt_labels_by_position_and_never_guesses():
     assert "YOU" not in p and "THEM" not in p
 
 
-# ---------------------------------------------------------------- tesseract fallback
-@pytest.mark.parametrize("side,rel_x,expected", [
-    ("right", 0.80, "YOU"), ("right", 0.20, "THEM"), ("right", 0.50, None),
-    ("left", 0.80, "THEM"), ("left", 0.20, "YOU"), ("left", 0.50, None),
-    ("mix", 0.80, "RIGHT"), ("mix", 0.20, "LEFT"), ("mix", 0.50, None),
-])
-def test_tesseract_position_to_speaker(side, rel_x, expected):
-    assert ocr._speaker_for_position(rel_x, side) == expected
+# ------------------------------------------------- vision is the only extraction path
+# The pytesseract fallback and its _speaker_for_position helper were deleted 2026-11-29.
+# These pin the two behaviours that replaced it, because the difference between them is
+# the difference between blaming the user and owning a fault.
+
+def test_vision_failure_raises_rather_than_degrading(monkeypatch):
+    """No second path. A vision error must reach main.py as a failure, not as empty text."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(ocr, "HTTPX_AVAILABLE", True)
+    def boom(*a, **k):
+        raise RuntimeError("upstream 529")
+    monkeypatch.setattr(ocr, "_extract_via_vision", boom)
+    with pytest.raises(ocr.OcrUnavailable):
+        ocr._extract_single(b"x", 0, "right")
+
+
+def test_empty_vision_output_is_not_an_error(monkeypatch):
+    """A blank or unreadable image is the user's situation, not a system fault, so it
+    returns "" and lets the MIN_OCR_CHARS guard give actionable guidance instead of 503."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(ocr, "HTTPX_AVAILABLE", True)
+    monkeypatch.setattr(ocr, "_extract_via_vision", lambda *a, **k: "   ")
+    assert ocr._extract_single(b"x", 0, "right") == ""
+
+
+@pytest.mark.parametrize("missing", ["key", "httpx"])
+def test_no_vision_path_available_raises(monkeypatch, missing):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "" if missing == "key" else "k")
+    monkeypatch.setattr(ocr, "HTTPX_AVAILABLE", missing != "httpx")
+    with pytest.raises(ocr.OcrUnavailable):
+        ocr._extract_single(b"x", 0, "right")
+
+
+def test_tesseract_is_gone_and_stays_gone():
+    """Pins the deletion. Re-adding it needs a deliberate change here, not a quiet import."""
+    assert not hasattr(ocr, "TESSERACT_AVAILABLE")
+    assert not hasattr(ocr, "_extract_via_tesseract")
+    assert not hasattr(ocr, "_preprocess")
+    src = open(ocr.__file__, encoding="utf-8").read()
+    assert "import pytesseract" not in src
 
 
 # ---------------------------------------------------------------- downstream fail-closed

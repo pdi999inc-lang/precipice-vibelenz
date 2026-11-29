@@ -1,34 +1,44 @@
 """
 ocr.py - VibeLenz image text extraction.
 
-Strategy:
-1. PRIMARY: Claude vision API (Haiku) — handles dark mode, chat bubbles,
-   redaction bars, emoji, and variable layouts natively. Requires ANTHROPIC_API_KEY.
-2. FALLBACK: pytesseract with preprocessing — used if vision API is unavailable
-   or returns an error. Lower accuracy on dark/complex screenshots.
-3. Fail-closed: any unrecoverable error is re-raised to caller (main.py → 503/422).
+VISION ONLY. Claude vision (Haiku) reads bubble position, colour and layout natively and
+returns YOU/THEM attributed text. There is no second extraction path, by design.
 
-ARCHITECTURE
-------------
-[V1] Vision-primary path (_extract_via_vision):
-     Sends raw image bytes to claude-haiku-4-5-20251001 as base64 with a structured
-     prompt. Model reads bubble position, color, and layout natively — no preprocessing
-     needed. Returns YOU/THEM attributed text. Falls back to Tesseract on API error.
+WHY THERE IS NO FALLBACK (pytesseract removed 2026-11-29)
+---------------------------------------------------------
+It was removed rather than repaired, for three reasons, in increasing order of weight:
 
-[V2] Tesseract fallback (_extract_via_tesseract):
-     Original Tesseract pipeline retained as fallback. PSM 11 (sparse text), solid-band
-     masking, and word-confidence quality gate from prior fixes are preserved.
+1. It had never actually run in production. The tesseract BINARY was never installed -
+   nixpacks.toml declared it under aptPkgs, but the service builds with RAILPACK, which
+   does not read that file. The pip wrapper imported fine, so TESSERACT_AVAILABLE was
+   true in every deployment and its "unavailable" branch was dead code.
 
-[V3] Quality gate on Tesseract path only:
-     Vision output is trusted. Quality gate (mean word confidence < 40 AND word count
-     < 8) applies only to Tesseract fallback path, not vision path.
+2. It was demoted from primary in Sept 2026 on measurement, not taste. On iOS dark-mode
+   chat screenshots it produced partial words, garbled word order and symbol-soup at
+   45-60% confidence against 95% for vision. Classical OCR is not built for chat bubbles
+   at variable x-positions on dark backgrounds.
+
+3. Its own [V3] word-confidence gate could not contain that. The gate raised inside a try
+   whose handler retried flat OCR and returned the garbage anyway, and its condition was
+   `mean_conf < 40 AND word_count < 8`, so verbose garbage never tripped it at all.
+   Downstream, symbol-soup had already been observed clearing MIN_OCR_CHARS=50.
+
+Restoring it would ship a path that produces unreadable text, cannot detect that it is
+unreadable, and hands it to the analyser. For a safety product that is strictly worse
+than returning no answer: a wrong read is acted on, a missing one is not.
+
+If outage resilience is wanted later, the answer is a second VISION provider or a retry
+queue - not a classical-OCR path whose output cannot be trusted or checked.
+
+FAIL-CLOSED. If vision cannot run or raises, extract_text_from_images raises
+OcrUnavailable and main.py returns 503. An image that legitimately contains no text is
+NOT an error: that returns "" so the MIN_OCR_CHARS guard can give the user the
+actionable "clearer image" response instead of blaming the system.
 """
 
 import base64
-import io
 import logging
 import os
-import statistics
 from typing import List, Optional
 
 logger = logging.getLogger("vibelenz.ocr")
@@ -40,24 +50,8 @@ except ImportError:
     HTTPX_AVAILABLE = False
     logger.warning("httpx not available — vision OCR path disabled")
 
-try:
-    import numpy as np
-    NUMPY_AVAILABLE = True
-except ImportError:
-    NUMPY_AVAILABLE = False
-
-try:
-    import pytesseract
-    from PIL import Image, ImageEnhance, ImageFilter, ImageOps
-
-    if os.name == "nt":
-        pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-
-    TESSERACT_AVAILABLE = True
-    logger.info("pytesseract loaded successfully")
-except ImportError:
-    TESSERACT_AVAILABLE = False
-    logger.warning("pytesseract not available — Tesseract fallback disabled")
+class OcrUnavailable(RuntimeError):
+    """Text extraction could not be performed. Never analyse a partial read."""
 
 
 # Vision API settings
@@ -65,14 +59,6 @@ except ImportError:
 VISION_MODEL = os.environ.get("VL_VISION_MODEL", "claude-haiku-4-5-20251001")
 VISION_TIMEOUT_S = 20.0
 VISION_MAX_TOKENS = 1024
-
-# Tesseract fallback settings
-MIN_DIMENSION = 1000
-UPSCALE_FACTOR = 2.0
-DARK_UI_THRESHOLD = 100
-MIN_WORD_CONFIDENCE = 40
-MIN_WORD_COUNT = 8
-SOLID_BAND_VARIANCE = 5.0
 
 # Vision extraction prompt — instructs Claude to read bubble layout and attribute speakers.
 # Constraints are tight to prevent the model from interpreting or editorializing.
@@ -147,21 +133,6 @@ def _vision_user_prompt(user_side: str) -> str:
     return _VISION_USER_PROMPT  # right / default: byte-identical to the legacy prompt
 
 
-def _speaker_for_position(rel_x: float, user_side: str):
-    """Tesseract fallback: map a line's horizontal position to a speaker label."""
-    if rel_x > 0.52:
-        side = "right"
-    elif rel_x < 0.48:
-        side = "left"
-    else:
-        return None
-    if user_side == "mix":
-        return "RIGHT" if side == "right" else "LEFT"
-    if user_side == "left":
-        return "YOU" if side == "left" else "THEM"
-    return "YOU" if side == "right" else "THEM"
-
-
 def extract_text_from_images(image_bytes_list: List[bytes], user_side: str = "right") -> str:
     """
     Accept list of raw image bytes. Return combined extracted text string.
@@ -198,22 +169,31 @@ def _extract_single(image_bytes: bytes, idx: int, user_side: str = "right") -> s
     """
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
 
-    if api_key and HTTPX_AVAILABLE:
-        try:
-            text = _extract_via_vision(image_bytes, idx, api_key, user_side)
-            if text and text.strip():
-                logger.info(f"Image {idx}: vision OCR succeeded — {len(text)} chars")
-                return text
-            logger.warning(f"Image {idx}: vision OCR returned empty — falling back to Tesseract")
-        except Exception as vision_err:
-            logger.warning(f"Image {idx}: vision OCR failed ({vision_err}) — falling back to Tesseract")
-    else:
-        if not api_key:
-            logger.info(f"Image {idx}: no API key — using Tesseract")
-        if not HTTPX_AVAILABLE:
-            logger.info(f"Image {idx}: httpx unavailable — using Tesseract")
+    if not api_key:
+        raise OcrUnavailable("ANTHROPIC_API_KEY is not set")
+    if not HTTPX_AVAILABLE:
+        raise OcrUnavailable("httpx is not installed")
 
-    return _extract_via_tesseract(image_bytes, idx, user_side)
+    try:
+        text = _extract_via_vision(image_bytes, idx, api_key, user_side)
+    except Exception as vision_err:
+        # Fail closed. There is no second extraction path - see the module docstring for
+        # why the pytesseract fallback was deleted rather than repaired.
+        logger.error("Image %d: vision OCR failed (%s: %s)"
+                     % (idx, type(vision_err).__name__, vision_err))
+        raise OcrUnavailable(
+            "vision OCR failed: %s" % type(vision_err).__name__) from vision_err
+
+    if not (text and text.strip()):
+        # NOT an error. A blank, cropped-empty or unreadable image legitimately yields
+        # nothing, and that is the user's situation, not a system fault. Returning ""
+        # lets the MIN_OCR_CHARS guard in main.py answer with the actionable "clearer
+        # image" message rather than a 503 that blames us for their screenshot.
+        logger.warning("Image %d: vision OCR returned no text" % idx)
+        return ""
+
+    logger.info("Image %d: vision OCR succeeded - %d chars" % (idx, len(text)))
+    return text
 
 
 def _extract_via_vision(image_bytes: bytes, idx: int, api_key: str, user_side: str = "right") -> str:
@@ -290,148 +270,3 @@ def _extract_via_vision(image_bytes: bytes, idx: int, api_key: str, user_side: s
     raw = json_text(data)
     logger.debug(f"Image {idx}: vision raw output: {raw[:200]}")
     return raw
-
-
-def _extract_via_tesseract(image_bytes: bytes, idx: int, user_side: str = "right") -> str:
-    """
-    [V2] Tesseract fallback path.
-
-    Preprocesses the image (upscale, grayscale, dark-mode inversion,
-    solid-band masking, contrast enhance, sharpen) then runs pytesseract
-    with PSM 11 (sparse text). Applies word-confidence quality gate [V3].
-    """
-    if not TESSERACT_AVAILABLE:
-        logger.warning(f"Image {idx}: Tesseract unavailable — returning empty")
-        return ""
-
-    image = Image.open(io.BytesIO(image_bytes))
-    processed = _preprocess(image)
-    img_width = processed.width
-    config = "--psm 11 --oem 3"
-
-    try:
-        data = pytesseract.image_to_data(
-            processed, config=config, output_type=pytesseract.Output.DICT
-        )
-
-        # [V3] Word-confidence quality gate — Tesseract path only.
-        retained_confs = [
-            int(data["conf"][i])
-            for i in range(len(data["text"]))
-            if (data["text"][i] or "").strip() and int(data["conf"][i]) >= 20
-        ]
-        mean_conf = statistics.mean(retained_confs) if retained_confs else 0
-        word_count = len(retained_confs)
-        logger.info(f"Image {idx}: Tesseract mean_conf={mean_conf:.1f}, words={word_count}")
-
-        if mean_conf < MIN_WORD_CONFIDENCE and word_count < MIN_WORD_COUNT:
-            raise ValueError(
-                f"OCR quality too low: mean_conf={mean_conf:.1f} < {MIN_WORD_CONFIDENCE}, "
-                f"word_count={word_count} < {MIN_WORD_COUNT}."
-            )
-
-        line_bucket_px = 15
-        lines: dict = {}
-        for i in range(len(data["text"])):
-            word = (data["text"][i] or "").strip()
-            if not word:
-                continue
-            conf = int(data["conf"][i])
-            if conf < 20:
-                continue
-            top = data["top"][i]
-            left = data["left"][i]
-            width = data["width"][i]
-            center_x = left + width / 2
-            bucket = (top // line_bucket_px) * line_bucket_px
-            if bucket not in lines:
-                lines[bucket] = {"words": [], "cx_sum": 0.0, "cx_count": 0}
-            lines[bucket]["words"].append((left, word))
-            lines[bucket]["cx_sum"] += center_x
-            lines[bucket]["cx_count"] += 1
-
-        if not lines:
-            raise ValueError("No lines detected by image_to_data")
-
-        result_parts: list = []
-        prev_speaker = None
-
-        for bucket in sorted(lines.keys()):
-            line = lines[bucket]
-            avg_cx = line["cx_sum"] / line["cx_count"]
-            rel_x = avg_cx / img_width
-
-            speaker = _speaker_for_position(rel_x, user_side)
-
-            words_sorted = " ".join(w for _, w in sorted(line["words"], key=lambda x: x[0]))
-
-            if speaker and speaker != prev_speaker:
-                result_parts.append(f"\n{speaker}: {words_sorted}")
-            elif speaker:
-                result_parts.append(words_sorted)
-            else:
-                result_parts.append(words_sorted)
-
-            if speaker:
-                prev_speaker = speaker
-
-        text = " ".join(result_parts).strip()
-        logger.info(f"Image {idx}: Tesseract extracted {len(text)} chars")
-        return text
-
-    except Exception as layout_err:
-        # The flat retry is guarded. It was not, and the unguarded form double-faulted:
-        # when image_to_data raised TesseractNotFoundError, this handler logged "trying
-        # flat OCR" and then image_to_string raised the SAME error with nothing to catch
-        # it. The log therefore claimed a second attempt that could never have run, which
-        # is the kind of line that costs an hour when you are reading it at 3am.
-        #
-        # Anything that stops image_to_data for an environmental reason - no binary, bad
-        # permissions, a corrupt install - stops image_to_string identically. Only a
-        # layout/parse failure is genuinely worth retrying flat.
-        logger.warning(f"Image {idx}: Tesseract layout failed ({layout_err}), trying flat OCR")
-        try:
-            text = pytesseract.image_to_string(processed, config=config)
-        except Exception as flat_err:
-            logger.error(
-                f"Image {idx}: Tesseract flat OCR also failed "
-                f"({type(flat_err).__name__}: {flat_err})")
-            raise
-        logger.info(f"Image {idx}: Tesseract flat fallback {len(text)} chars")
-        return text
-
-
-def _preprocess(image):
-    """Preprocess for Tesseract fallback only. Vision path skips this."""
-    image = image.convert("RGB")
-    w, h = image.size
-    if min(w, h) < MIN_DIMENSION:
-        scale = UPSCALE_FACTOR
-        image = image.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
-        logger.debug(f"Upscaled {w}x{h} -> {image.size}")
-
-    gray = image.convert("L")
-    pixels = list(gray.getdata())
-    mean_brightness = statistics.mean(pixels)
-
-    if mean_brightness < DARK_UI_THRESHOLD:
-        gray = ImageOps.invert(gray)
-        logger.debug("Dark UI detected — inverted")
-
-    if NUMPY_AVAILABLE:
-        try:
-            arr = np.array(gray)
-            row_variance = arr.var(axis=1)
-            solid_rows = row_variance < SOLID_BAND_VARIANCE
-            solid_count = int(solid_rows.sum())
-            if solid_count > 0:
-                arr[solid_rows] = 255
-                gray = Image.fromarray(arr)
-                logger.debug(f"Masked {solid_count} solid-color rows")
-        except Exception as e:
-            logger.warning(f"Solid-band masking failed: {e}")
-
-    enhancer = ImageEnhance.Contrast(gray)
-    gray = enhancer.enhance(2.0)
-    gray = gray.filter(ImageFilter.SHARPEN)
-    return gray
