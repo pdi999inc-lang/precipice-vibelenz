@@ -58,6 +58,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -570,7 +571,17 @@ def run_reminders(
     now: Optional[datetime] = None,
     limit: int = SEND_BATCH_LIMIT,
     sender: Optional[Callable[..., Tuple[bool, Optional[str]]]] = None,
+    dry_run: bool = False,
 ) -> dict:
+    """Send one reminder to each due visitor. Reports only when dry_run is True.
+
+    dry_run must be a parameter here and cannot be faked by passing a no-op `sender`.
+    The claim UPDATE below runs BEFORE the send - deliberately, so a crash mid-send can
+    never double-send - which means a no-op sender would still increment reminder_count
+    and set last_reminder_at, silently burning a visitor's MAX_REMINDERS entitlement
+    while delivering nothing. A dry run that mutates state is worse than no dry run,
+    because it looks safe.
+    """
     sender = sender or _send_email  # resolved at call time, not definition time
     ensure_schema()
     now = now or _utcnow()
@@ -586,8 +597,14 @@ def run_reminders(
         """,
         (MAX_REMINDERS, inactive_cut, gap_cut, limit), "all",
     ) or []
-    sent = failed = skipped = 0
+    sent = failed = skipped = would_send = 0
     for vid, email, unsub_token, full_name in rows:
+        if dry_run:
+            # Report and move on. Must NOT fall through to the claim UPDATE - see the
+            # docstring. Nothing is written and nothing is sent.
+            would_send += 1
+            log.info("email_reminder_dry_run visitor=%s would_send=1", vid[:6])
+            continue
         # Claim BEFORE sending: a crash after send can never double-send.
         claimed = _exec(
             """
@@ -611,11 +628,31 @@ def run_reminders(
             failed += 1
             _exec("UPDATE email_visitors SET last_send_error = %s WHERE visitor_id = %s", (err, vid))
         log.info("email_reminder visitor=%s ok=%s err=%s", vid[:6], ok, err)
-    summary = {"eligible": len(rows), "sent": sent, "failed": failed, "skipped": skipped}
+    summary = {
+        "mode": "dry_run" if dry_run else "execute",
+        "eligible": len(rows), "sent": sent, "failed": failed, "skipped": skipped,
+    }
+    if dry_run:
+        summary["would_send"] = would_send
     log.info("email_reminder_run %s", json.dumps(summary))
     return summary
 
 
 if __name__ == "__main__":  # pragma: no cover
-    logging.basicConfig(level=logging.INFO)
-    print(json.dumps(run_reminders()))
+    import argparse
+
+    ap = argparse.ArgumentParser(
+        description="Send due reminder emails. DRY RUN unless --execute is passed.")
+    ap.add_argument("--execute", action="store_true",
+                    help="actually send. Without it, nothing is sent and nothing is written.")
+    _args = ap.parse_args()
+
+    # stream=sys.stdout, not the logging default of stderr: Railway tags stderr as an
+    # "error" line, which would render every successful nightly run red and teach the
+    # operator to ignore this job's output. Same lesson as app/retention.py.
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                        format="%(levelname)s %(name)s %(message)s")
+    _summary = run_reminders(dry_run=not _args.execute)
+    print(json.dumps(_summary, indent=2))
+    if not _args.execute:
+        print("\nNothing was sent. Re-run with --execute to send.")

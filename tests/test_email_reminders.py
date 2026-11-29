@@ -453,3 +453,49 @@ def test_reminder_name_is_html_escaped():
     _subject, _text, html_body = er._reminder_message("https://x/u", name='Ri<b>cky</b> & "Co"')
     assert "<b>cky" not in html_body
     assert "&lt;b&gt;cky&lt;/b&gt;" in html_body
+
+
+# ---------------------------------------------------------------- dry run
+# run_reminders claims BEFORE it sends (reminder_count += 1, last_reminder_at = now) so a
+# crash mid-send can never double-send. That makes a no-op `sender` a FALSE dry run: it
+# would burn the visitor's MAX_REMINDERS entitlement while delivering nothing. These pin
+# the real thing - dry_run must skip the claim, not just the send.
+
+def _row(db, field):
+    cur = db.execute(f"SELECT {field} FROM email_visitors LIMIT 1")
+    return cur.fetchone()[0]
+
+
+def test_dry_run_sends_nothing_but_reports_who_is_due(client, outbox, db):
+    _confirmed_visitor(client, outbox)
+    res = er.run_reminders(now=_now_plus(25), dry_run=True)
+    assert res["mode"] == "dry_run"
+    assert res["eligible"] == 1
+    assert res["would_send"] == 1
+    assert res["sent"] == 0
+    assert outbox == []
+
+
+def test_dry_run_does_not_consume_the_reminder_entitlement(client, outbox, db):
+    """The whole point. A dry run that increments reminder_count looks safe and is not."""
+    _confirmed_visitor(client, outbox)
+    before_count = _row(db, "reminder_count")
+    before_last = _row(db, "last_reminder_at")
+    er.run_reminders(now=_now_plus(25), dry_run=True)
+    assert _row(db, "reminder_count") == before_count
+    assert _row(db, "last_reminder_at") == before_last
+
+
+def test_dry_run_leaves_the_real_send_still_due(client, outbox, db):
+    """A dry run must not consume the slot: executing afterwards still delivers."""
+    _confirmed_visitor(client, outbox)
+    er.run_reminders(now=_now_plus(25), dry_run=True)
+    assert er.run_reminders(now=_now_plus(25))["sent"] == 1
+    assert len(outbox) == 1
+
+
+def test_execute_is_still_the_default_for_the_function(client, outbox):
+    """Only the CLI defaults to dry run. In-process callers keep the old behaviour."""
+    _confirmed_visitor(client, outbox)
+    res = er.run_reminders(now=_now_plus(25))
+    assert res["mode"] == "execute" and res["sent"] == 1
