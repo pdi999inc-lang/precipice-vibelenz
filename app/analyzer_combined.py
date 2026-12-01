@@ -1472,7 +1472,10 @@ def _assign_lane(
         if connection_label and connection_label in connection_labels and not extraction_present and not pressure_present:
             return {"lane": "BENIGN", "primary_label": connection_label}
         return {"lane": "DATING_AMBIGUOUS", "primary_label": "mixed_intent"}
-    if relationship_type in {"dating", "family", "friend", "match", "partner", "ex"} and not extraction_present and not pressure_present:
+    # Established relationships only. "match" (a dating-app match) is a new person, so it
+    # must not get the "you know each other" read (2026-12-01: the backup engine told new
+    # matches "You know each other"). "current_partner" is the picker's value for "partner".
+    if relationship_type in {"dating", "family", "friend", "partner", "current_partner", "ex"} and not extraction_present and not pressure_present:
         return {"lane": "RELATIONSHIP_NORMAL", "primary_label": "relationship_context"}
     if connection_label and connection_label in connection_labels and not extraction_present and not pressure_present:
         return {"lane": "BENIGN", "primary_label": connection_label}

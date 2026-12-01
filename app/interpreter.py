@@ -544,8 +544,9 @@ def _connection_copy(out: Dict[str, Any], other_gender: str = "unknown", relatio
             out["social_tone"] = "open, warm, and responsive"
         out["interest_summary"] = "warm and connected"
         out["positive_signals"] = [p for p in (out.get("positive_signals") or []) if "sexual" not in str(p)]
-    # T1: non-stranger relationship_type shifts accountability framing to established-relationship context
-    if relationship_type not in {"", "stranger"}:
+    # T1: non-stranger relationship_type shifts accountability framing to established-relationship context.
+    # A dating-app match is a new person, not an established relationship (2026-12-01).
+    if relationship_type not in {"", "stranger", "match"}:
         out["accountability"] = "You are analyzing an established relationship context — compare this exchange against the pattern you already know, not against how a new interaction would read."
     # When financial extraction signals are present: suppress positive signals and surface warning.
     # Positive signal chips create false reassurance when a financial ask is present.
