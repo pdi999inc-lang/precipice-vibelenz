@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from app.analyzer_combined import analyze_text  # noqa: E402
 from app.interpreter import interpret_analysis  # noqa: E402
+from app import age_voice  # noqa: E402
 
 import re
 
@@ -62,10 +63,15 @@ def _list(v):
 
 def run_case(case, use_llm):
     t0 = time.time()
+    band = age_voice.normalize_band(case.get("user_age_band"))
     res = analyze_text(case["text"], relationship_type=case["relationship_type"], use_llm=use_llm)
+    if band != "unspecified":
+        # Same order as main.py: the raise-only 55+ floor runs before the interpreter.
+        res = age_voice.apply_age_floor(res, case["text"], case["relationship_type"], band)
     out = interpret_analysis(res, extracted_text=case["text"],
                              relationship_type=case["relationship_type"],
-                             requested_mode=case.get("mode", "risk"), use_llm=use_llm)
+                             requested_mode=case.get("mode", "risk"), use_llm=use_llm,
+                             user_age_band=band)
     secs = time.time() - t0
 
     lane = str(out.get("lane") or res.get("lane"))
@@ -92,6 +98,12 @@ def run_case(case, use_llm):
     _eff = out.get("effort_balance_raw")
     if case.get("expect_effort") and case["expect_effort"] != "unclear" and _eff:
         checks["effort"] = str(_eff).lower() == case["expect_effort"]
+    if "expect_risk_level_any" in case:
+        checks["risk_level"] = str(out.get("risk_level") or "").upper() in case["expect_risk_level_any"]
+    slang = age_voice.slang_used(band, [out.get(k) for k in NARRATIVE_KEYS])
+    if band != "unspecified" and out.get("presentation_mode") != "connection":
+        # Hard rule: era slang never lands on a protective read.
+        checks["no_slang_on_risk"] = not slang
     if case.get("no_romance"):
         text_all = " ".join(str(out.get(k) or "") for k in NARRATIVE_KEYS + ["human_label", "interest_summary", "social_tone"]).lower()
         checks["no_romance"] = not any(w in text_all for w in ROMANCE)
@@ -102,6 +114,9 @@ def run_case(case, use_llm):
         "passed": all(checks.values()), "voice_hits": voice_hits,
         "diagnosis": str(out.get("diagnosis") or "")[:300],
         "effort": out.get("effort_balance_raw"),
+        "band": band, "slang": slang,
+        "slang_eligible": bool(band in age_voice.BANDS and out.get("presentation_mode") == "connection"
+                               and out.get("llm_enriched")),
     }
 
 
@@ -122,7 +137,10 @@ def main():
              f"- Models: {models}",
              f"- Passed: **{passed}/{len(rows)}**",
              f"- Avg seconds/case: {sum(r['secs'] for r in rows)/len(rows):.1f}",
-             f"- LLM-enriched: {sum(bool(r['enriched']) for r in rows)}/{len(rows)}", "",
+             f"- LLM-enriched: {sum(bool(r['enriched']) for r in rows)}/{len(rows)}",
+             f"- Era slang used (enriched connection reads with an age range): "
+             f"{sum(bool(r['slang']) for r in rows if r['slang_eligible'])}/{sum(r['slang_eligible'] for r in rows)}"
+             " (directional: the model is told to skip slang that doesn't fit)", "",
              "| Case | Pass | Lane | Score | Secs | Failed checks |",
              "|---|---|---|---|---|---|"]
     for r in rows:
@@ -131,7 +149,8 @@ def main():
         lines.append(f"| {r['id']} | {'✅' if r['passed'] else '❌'} | {r['lane']} | {r['score']} | {r['secs']} | {failed} |")
     lines += ["", "## Diagnoses (read these — specificity is judged by you, not the script)", ""]
     for r in rows:
-        lines.append(f"**{r['id']}** — {r['diagnosis']}" + (f"  \n_llm_error: {r['llm_error']}_" if r["llm_error"] else ""))
+        lines.append(f"**{r['id']}** — {r['diagnosis']}" + (f"  \n_llm_error: {r['llm_error']}_" if r["llm_error"] else "")
+                     + (f"  \n_age {r['band']}, slang: {', '.join(r['slang']) or 'none'}_" if r["band"] != "unspecified" else ""))
         lines.append("")
     out = ROOT / f"evals/report_{a.label}.md"
     out.write_text("\n".join(lines), encoding="utf-8")

@@ -41,6 +41,8 @@ _LOG_SAFE_KEYS = (
     "event", "session_id", "request_id", "timestamp", "processing_time_ms",
     "image_count", "ocr_char_count", "risk_score", "lane", "vie_action",
     "confidence", "signal_count", "signals", "active_combos", "degraded",
+    # app/age_voice.audit_view: band, ids, and phrases from our own slang table. No chat text.
+    "age",
 )
 # Only an exception CLASS name may be logged, never the message. Truncating the
 # message does not work: an LLM parse failure reads
@@ -127,6 +129,7 @@ def write_audit_record(
     # passes it; records written before the move keep their "gottman" key.
     gottman: Optional[Dict[str, Any]] = None,
     consistency: Optional[Dict[str, Any]] = None,
+    age: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Write a structured audit record for a single analysis request.
@@ -164,6 +167,9 @@ def write_audit_record(
         record["gottman"] = gottman
     if consistency is not None:
         record["consistency"] = consistency
+    # Age range view (app/age_voice.audit_view). Audit-only, additive, absent when unused.
+    if age is not None:
+        record["age"] = age
     # FLAG-tier injection signal (analyzer_combined._check_injection_soft). Audit-only,
     # additive key, absent when nothing matched; never affects the decision above.
     if isinstance(result, dict) and result.get("injection_suspected") is not None:

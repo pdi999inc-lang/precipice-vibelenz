@@ -52,11 +52,21 @@ def _is_gated(payload: dict) -> bool:
         return True
     if payload.get("pressure_present"):
         return True
+    if payload.get("age_floor"):
+        # 55+ romance-setup floor (app/age_voice.py): no flirty suggestions on that read.
+        return True
     return False
 
 
 def _safety_reply(payload: dict) -> dict:
     """Return the single protective suggestion for gated lanes."""
+    if payload.get("age_floor") and str(payload.get("lane", "")).upper() not in _GATED_LANES:
+        return {
+            "suggested_replies": [{"tone": "safety", "text": "ask for a quick video call before this goes any further"}],
+            "reply_mode": "safety",
+            "replies_suppressed": True,
+            "replies_suppressed_reason": "romance-setup check active - normal suggestions suppressed",
+        }
     lane = str(payload.get("lane", "")).upper()
     reply = _SAFETY_REPLIES.get(lane, _DEFAULT_SAFETY)
     return {
@@ -67,7 +77,32 @@ def _safety_reply(payload: dict) -> dict:
     }
 
 
-def _build_system_prompt() -> str:
+# Style lines that the age range replaces (app/age_voice.reply_style_block). With no
+# range the prompt below is returned byte-for-byte as before.
+_AGE_SWAPPED_LINES = (
+    "- Write in lowercase unless emphasis genuinely requires caps\n",
+    "- Use fragments, contractions, casual abbreviations naturally\n",
+    "- Drop trailing periods on short messages\n",
+    "- No emoji unless the conversation already uses them\n",
+)
+_AGE_SWAPPED_TAIL = "- Each suggestion must feel like a different person wrote it\n\n"
+
+
+def _build_system_prompt(user_age_band: str = "unspecified") -> str:
+    base = _base_system_prompt()
+    try:
+        from app.age_voice import reply_style_block
+        style = reply_style_block(user_age_band)
+    except Exception:  # noqa: BLE001 - fall back to the unchanged prompt
+        style = ""
+    if not style or any(base.count(l) != 1 for l in _AGE_SWAPPED_LINES + (_AGE_SWAPPED_TAIL,)):
+        return base
+    for line in _AGE_SWAPPED_LINES:
+        base = base.replace(line, "")
+    return base.replace(_AGE_SWAPPED_TAIL, "- Match the user's own texting style when their YOU: lines show one\n\n" + style + "\n")
+
+
+def _base_system_prompt() -> str:
     return (
         "You are VibeLenz's reply assistant. You generate realistic text message suggestions "
         "that the user can copy and send. You write like a real person texting — not like an AI.\n\n"
@@ -186,9 +221,10 @@ def _build_user_prompt(
     )
 
 
-def _validate_suggestions(suggestions: list, deescalate: bool = False) -> List[dict]:
+def _validate_suggestions(suggestions: list, deescalate: bool = False, keep_periods: bool = False) -> List[dict]:
     """Enforce constraints on LLM output. Drop malformed items.
-    deescalate=True: a 'playful' item is dropped (the advice said to lower the temperature)."""
+    deescalate=True: a 'playful' item is dropped (the advice said to lower the temperature).
+    keep_periods=True: older age ranges end sentences with periods; leave them."""
     valid = []
     allowed_tones = {"playful", "direct", "cautious", "warm"}
     for item in suggestions:
@@ -207,9 +243,10 @@ def _validate_suggestions(suggestions: list, deescalate: bool = False) -> List[d
         if len(words) > 25:
             text = " ".join(words[:25])
         # Strip formal punctuation artifacts
-        text = text.replace(";", "").replace(":", " ").replace("—", " ").replace("--", " ")
+        # A colon between digits is a time ("7:30"), not formal punctuation: keep it.
+        text = _re.sub(r"(?<!\d):(?!\d)", " ", text.replace(";", "")).replace("—", " ").replace("--", " ")
         # Strip trailing period on short messages (under 8 words)
-        if len(words) <= 8 and text.endswith("."):
+        if not keep_periods and len(words) <= 8 and text.endswith(".") and not text.endswith(".."):
             text = text[:-1]
         valid.append({"tone": tone, "text": text.strip()})
     return valid[:3]
@@ -220,6 +257,7 @@ def _call_llm(
     reply_mode: str,
     other_gender: str,
     payload: dict,
+    user_age_band: str = "unspecified",
 ) -> List[dict]:
     """Call Claude Haiku to generate reply suggestions. Returns parsed list or []."""
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -237,7 +275,7 @@ def _call_llm(
             client, "reply",
             model=_model,
             max_tokens=1024,
-            system=_build_system_prompt(),
+            system=_build_system_prompt(user_age_band),
             messages=[{
                 "role": "user",
                 "content": _build_user_prompt(extracted_text, reply_mode, other_gender, payload),
@@ -256,8 +294,14 @@ def _call_llm(
         if not isinstance(parsed, list):
             logger.warning("reply_engine: LLM returned non-array JSON")
             return []
+        try:
+            from app.age_voice import keep_periods as _keep_periods
+            _kp = _keep_periods(user_age_band)
+        except Exception:  # noqa: BLE001
+            _kp = False
         return _validate_suggestions(
-            parsed, deescalate=needs_deescalation(str(payload.get("practical_next_steps") or "")))
+            parsed, deescalate=needs_deescalation(str(payload.get("practical_next_steps") or "")),
+            keep_periods=_kp)
 
     except json.JSONDecodeError as e:
         logger.warning(f"reply_engine: JSON parse failed: {e}")
@@ -271,6 +315,7 @@ def generate_replies(
     payload: dict,
     extracted_text: str,
     other_gender: str = "unknown",
+    user_age_band: str = "unspecified",
 ) -> dict:
     """
     Generate 2-3 suggested replies based on conversation analysis.
@@ -296,7 +341,11 @@ def generate_replies(
         reply_mode = "next_move"
 
     # Generate via LLM
-    suggestions = _call_llm(extracted_text, reply_mode, other_gender, payload)
+    # No age range: the exact call that ran before the feature existed.
+    if user_age_band in ("", None, "unspecified"):
+        suggestions = _call_llm(extracted_text, reply_mode, other_gender, payload)
+    else:
+        suggestions = _call_llm(extracted_text, reply_mode, other_gender, payload, user_age_band)
 
     if not suggestions:
         return {

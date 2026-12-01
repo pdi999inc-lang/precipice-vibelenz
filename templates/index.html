@@ -73,6 +73,17 @@ html,body{min-height:100vh;width:100%;max-width:100%;-webkit-text-size-adjust:10
 .side-link{display:block;margin:14px auto 0;padding:6px 4px;background:none;border:0;font:inherit;font-size:0.8rem;color:var(--ink-soft);text-decoration:underline;cursor:pointer;}
 .side-link:hover{color:var(--coral);}
 .side-link[hidden]{display:none;}
+/* Age range (app/age_voice.py). Existing tokens only. */
+.age-wrap{margin-top:16px;text-align:left;}
+.age-lbl{font-size:0.86rem;font-weight:700;color:var(--ink);}
+.age-sub{font-size:0.74rem;color:var(--ink-soft);margin-top:3px;line-height:1.4;}
+.age-chips{display:flex;flex-wrap:wrap;gap:7px;margin-top:9px;}
+.age-chip{font:inherit;font-size:0.8rem;font-weight:600;color:var(--ink-soft);background:var(--card);border:1.5px solid var(--line);border-radius:999px;padding:7px 12px;cursor:pointer;transition:border-color .15s,color .15s;}
+.age-chip:hover{border-color:var(--coral);}
+.age-chip.sel{color:var(--ink);border-color:var(--coral);}
+.age-stop{display:none;margin-top:14px;background:var(--card);border:1.5px solid var(--line);border-radius:14px;padding:14px 15px;font-size:0.86rem;line-height:1.5;color:var(--ink);}
+.age-stop p{margin:0 0 8px;}
+.age-stop a{color:var(--ink);text-decoration:underline;}
 .r-opt{padding:12px 15px;font-size:0.88rem;color:var(--ink);cursor:pointer;display:flex;align-items:center;gap:10px;transition:background 0.15s;}
 .r-opt:hover{background:#16202C;}
 .r-opt.act{background:#16202C;}
@@ -196,6 +207,27 @@ body {
 <p class="choose-lbl">The read your group chat wishes it could give you.</p>
 {% endif %}
 </div>
+<!-- Age range (optional; see app/age_voice.py). Remembered on this device; sent with the read. -->
+<div class="age-wrap" id="ageWrap">
+  <div class="age-lbl">Your age</div>
+  <div class="age-sub">Optional. Tunes the read and the replies to you, and is kept with the read.</div>
+  <div class="age-chips" role="radiogroup" aria-label="Your age">
+    <button type="button" class="age-chip" data-age="under_18" role="radio" aria-checked="false">Under 18</button>
+    <button type="button" class="age-chip" data-age="18-24" role="radio" aria-checked="false">18&ndash;24</button>
+    <button type="button" class="age-chip" data-age="25-34" role="radio" aria-checked="false">25&ndash;34</button>
+    <button type="button" class="age-chip" data-age="35-44" role="radio" aria-checked="false">35&ndash;44</button>
+    <button type="button" class="age-chip" data-age="45-54" role="radio" aria-checked="false">45&ndash;54</button>
+    <button type="button" class="age-chip" data-age="55-64" role="radio" aria-checked="false">55&ndash;64</button>
+    <button type="button" class="age-chip" data-age="65+" role="radio" aria-checked="false">65+</button>
+    <button type="button" class="age-chip" data-age="unspecified" role="radio" aria-checked="false">Skip</button>
+  </div>
+  <div class="age-stop" id="ageStop" role="alert">
+    <p><strong>VibeLenz is for adults 18 and older, so it can't read conversations for you.</strong></p>
+    <p>If someone is asking you for photos, threatening to share pictures of you, or asking you for money, tell a parent or another adult you trust.</p>
+    <p>NCMEC's free <a href="https://takeitdown.ncmec.org" target="_blank" rel="noopener">Take It Down</a> service can help remove images taken when you were under 18. You can also report at <a href="https://report.cybertip.org" target="_blank" rel="noopener">report.cybertip.org</a> or <span style="white-space:nowrap">1-800-843-5678</span>.</p>
+    <p>If you are in danger right now, call 911.</p>
+  </div>
+</div>
 <div class="vl-samples">
   No screenshots handy? See how a read looks:
   <div class="vl-samples-row">
@@ -248,6 +280,7 @@ body {
 <input type="hidden" id="convId" name="conversation_id" value=""/>
 <input type="hidden" id="continueLast" name="continue_last" value="false"/>
 <input type="hidden" id="otherGender" name="other_gender" value="unknown"/>
+<input type="hidden" id="ageBand" name="user_age_band" value=""/>
 <div class="sh" id="step1Lbl">1. Drop the receipts <span style="font-size:0.72rem;font-weight:400;opacity:0.6;letter-spacing:0.01em;">— screenshots, oldest first</span></div>
 <div class="conv-toggle" id="inputToggle">
   <div class="conv-tab active" id="tabShots" onclick="setInputMode('shots')">📷 Screenshots</div>
@@ -594,6 +627,8 @@ function showEmailGate(){
   inp.focus();
 }document.getElementById('mf').addEventListener('submit', async e => {
   e.preventDefault();
+  // Under 18: never send anything (the server refuses too).
+  if ((document.getElementById('ageBand') || {}).value === 'under_18') { if (typeof vlAgeStop === 'function') vlAgeStop(true); return; }
   const fd = new FormData();
   if (inputMode === 'paste') {
     const _txt = document.getElementById('pasteBox').value.trim();
@@ -610,6 +645,7 @@ function showEmailGate(){
   fd.append('conversation_id', document.getElementById('convId').value || '');
   fd.append('continue_last', document.getElementById('continueLast').value || 'false');
   fd.append('other_gender', document.getElementById('otherGender').value || 'unknown');
+  fd.append('user_age_band', (document.getElementById('ageBand') || {}).value || '');
   // Which side of the screenshot is the user? Unknown/odd value fails closed to 'mix'.
   fd.append('user_side', ({left_white:'left', right_blue:'right', mix:'mix'})[document.getElementById('selRole').value] || 'mix');
   // Preserve UTM attribution on the POST
@@ -628,6 +664,7 @@ function showEmailGate(){
       try {
         const _j = await res.json();
         if (res.status === 403 && _j && _j.error === 'email_required') { showEmailGate(); return; }
+        if (res.status === 403 && _j && _j.error === 'age_blocked') { if (typeof vlAgeStop === 'function') vlAgeStop(true); return; }
         _msg = _j.message || _j.detail || _j.error || _msg;
         if (typeof _msg !== 'string') _msg = JSON.stringify(_msg);
       } catch (_e) { /* non-JSON error body — keep generic message */ }
@@ -714,6 +751,51 @@ function showEmailGate(){
       if (typeof dlg.close === 'function') { dlg.close(); } else { dlg.removeAttribute('open'); }
     });
   }
+})();
+</script>
+<script>
+/* Age range chips (app/age_voice.py). Remembered in localStorage on this device only.
+   Under 18 hides the form and keeps it hidden on this device. */
+(function(){
+  var KEY = 'vl_age_band';
+  var wrap = document.getElementById('ageWrap');
+  var hid = document.getElementById('ageBand');
+  if (!wrap || !hid) return;
+  var chips = wrap.querySelectorAll('.age-chip');
+  function store(v){ try { localStorage.setItem(KEY, v); } catch (e) {} }
+  function load(){ try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
+  function mark(v){
+    for (var i = 0; i < chips.length; i++) {
+      var on = chips[i].getAttribute('data-age') === v;
+      chips[i].classList.toggle('sel', on);
+      chips[i].setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+  }
+  window.vlAgeStop = function(on){
+    var stop = document.getElementById('ageStop');
+    var form = document.getElementById('mf');
+    var samples = document.querySelector('.vl-samples');
+    var row = wrap.querySelector('.age-chips');
+    var sub = wrap.querySelector('.age-sub');
+    if (stop) stop.style.display = on ? 'block' : 'none';
+    if (form) form.style.display = on ? 'none' : '';
+    if (samples) samples.style.display = on ? 'none' : '';
+    if (row) row.style.display = on ? 'none' : '';
+    if (sub) sub.style.display = on ? 'none' : '';
+  };
+  var known = {'under_18':1, '18-24':1, '25-34':1, '35-44':1, '45-54':1, '55-64':1, '65+':1, 'unspecified':1};
+  function set(v){
+    if (!known[v]) return;
+    hid.value = (v === 'unspecified') ? '' : v;
+    mark(v);
+    store(v);
+    if (v === 'under_18') window.vlAgeStop(true);
+  }
+  for (var i = 0; i < chips.length; i++) {
+    chips[i].addEventListener('click', function(){ set(this.getAttribute('data-age')); });
+  }
+  var saved = load();
+  if (saved) set(saved);
 })();
 </script>
 </body>

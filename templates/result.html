@@ -499,6 +499,15 @@
       {% endfor %}
     </div>
     {% endif %}
+    {# Texting-style notes (app/age_voice.py): hedged and deterministic; only when the user
+       picked an age range and the other person's typing habits are easy to misread at that age. #}
+    {% set _av_notes = (age_voice or {}).style_notes or [] %}
+    {% if _av_notes %}
+    <div class="section connection-section" id="ageStyleCard">
+      <h3>{{ (age_voice or {}).style_heading or "Style, not subtext" }}</h3>
+      {% for n in _av_notes %}<div style="margin-top:10px"><p>{{ n.text }}</p></div>{% endfor %}
+    </div>
+    {% endif %}
     {# Other ways to read it: quote-verified alternative reads only (app/context_reads.py).
        The old static per-lane list is no longer shown in connection mode. Hidden when empty. #}
     {% set _alts = (context_reads or {}).alt_reads or [] %}
@@ -702,6 +711,15 @@
         <p>{{ p.next_step }}</p>
       </div>
       {% endfor %}
+    </div>
+    {% endif %}
+    {# Steps card (app/age_voice.py): threats to share images, the 55+ romance-setup check,
+       or money asks, worded for the user's age range. Never on a physical-harm read. #}
+    {% set _av_card = (age_voice or {}).safety_card %}
+    {% if _av_card and _av_card.lines and primary_label != 'physical_harm_disclosed' %}
+    <div class="section" id="ageSafetyCard">
+      <h3>{{ _av_card.title }}</h3>
+      {% for l in _av_card.lines %}<div style="margin-top:10px"><p>{{ l }}</p></div>{% endfor %}
     </div>
     {% endif %}
     {% if signal_breakdown and signal_breakdown|length > 0 %}

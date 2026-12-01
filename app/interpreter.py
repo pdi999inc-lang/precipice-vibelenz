@@ -165,6 +165,27 @@ _MEDIUM_NONFRAUD_COPY = {
 }
 
 
+_ROMANCE_CUE_COPY = {
+    "off_platform": "they want to move the chat off the app",
+    "no_video": "there's a reason they can't video call or meet",
+    "far_away_job": "their job keeps them far away",
+    "fast_love": "the love talk is arriving fast",
+}
+
+
+def _romance_setup_copy(cues):
+    parts = [_ROMANCE_CUE_COPY[c] for c in cues if c in _ROMANCE_CUE_COPY] or ["several early tells line up"]
+    joined = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + ", and " + parts[-1]
+    return (
+        "This has the early shape of a romance scam, even though no one has asked for money yet.",
+        "Here, " + joined + ". Any one of these can be innocent. Together, they are how romance scams "
+        "usually start: weeks of trust-building, then an emergency and a request for money.",
+        "Ask for a live video call this week. Don't switch to WhatsApp or another app until you've seen "
+        "them on video. If money comes up for any reason, stop there.",
+        "Don't let how good the attention feels decide whether the person is real.",
+    )
+
+
 def _medium_nonfraud_kind(text: str) -> str:
     t = text or ""
     if _MED_DECEPTION.search(t):
@@ -206,6 +227,10 @@ def _risk_copy(out: Dict[str, Any], text: str = "") -> Dict[str, Any]:
             reasoning = "What pushes this upward is not mere discomfort. The visible pattern starts to lean on pressure or boundary friction, which matters more than tone alone."
             next_steps = "Tighten the boundary. State it clearly once, then watch whether the other person respects it without needing a long argument."
             accountability = "Do not explain away pressure just because it arrives wrapped in charm, confusion, or emotion."
+    elif out.get("age_floor") and str(out.get("risk_level", "LOW")).upper() in ("MEDIUM", "HIGH"):
+        # 55+ romance-setup floor (app/age_voice.py): early scam shape, no money ask yet.
+        out["medium_read_kind"] = "romance_setup"
+        diagnosis, reasoning, next_steps, accountability = _romance_setup_copy((out.get("age_floor") or {}).get("cues") or [])
     elif str(out.get("risk_level", "LOW")).upper() in ("MEDIUM", "HIGH"):
         # Non-fraud, non-coercion lane but a MEDIUM/HIGH score: copy must match the gauge.
         _kind = _medium_nonfraud_kind(text)
@@ -220,6 +245,9 @@ def _risk_copy(out: Dict[str, Any], text: str = "") -> Dict[str, Any]:
     out["mode_title"] = "Risk Analysis"
     out["mode_tagline"] = "Sharper read on contradiction, pressure, extraction, and protective next steps."
     out["human_label"] = _human_label(str(out.get("primary_label", "")), lane, domain_mode)
+    if out.get("age_floor") and out.get("medium_read_kind") == "romance_setup":
+        # The model's label ("warm receptivity") under a romance-setup read would undercut it.
+        out["human_label"] = "early romance-scam setup"
     out["diagnosis"] = diagnosis
     out["reasoning"] = reasoning
     out["practical_next_steps"] = next_steps
@@ -529,7 +557,7 @@ def _connection_copy(out: Dict[str, Any], other_gender: str = "unknown", relatio
     return out
 
 
-def _llm_enrich(result, extracted_text, presentation_mode, diagnosis, reasoning, practical_next_steps, accountability, user_side="right"):
+def _llm_enrich(result, extracted_text, presentation_mode, diagnosis, reasoning, practical_next_steps, accountability, user_side="right", age_block=""):
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         return {"diagnosis": diagnosis, "reasoning": reasoning, "practical_next_steps": practical_next_steps, "accountability": accountability, "llm_enriched": False, "llm_error": "no_api_key"}
@@ -550,6 +578,9 @@ def _llm_enrich(result, extracted_text, presentation_mode, diagnosis, reasoning,
     else:
         system_prompt = "You are VibeLenz, a conversation safety analyst. Give the user a clear, honest read on risk signals. Be direct and specific. Do not catastrophize. Do not minimize. Return ONLY a JSON object with keys: diagnosis, reasoning, practical_next_steps, accountability. No preamble. No markdown. Raw JSON only."
         user_prompt = f"CONVERSATION:\n{extracted_text}\n\nDETECTED SIGNALS:\nRisk signals: {json.dumps(result.get('key_signals', []))}\nConcern signals: {json.dumps(concern_signals)}\nPrimary label: {primary_label}\nLane: {lane}\nRisk score: {risk_score}\n\nDETERMINISTIC DRAFT:\nDiagnosis: {diagnosis}\nReasoning: {reasoning}\nNext steps: {practical_next_steps}\nAccountability: {accountability}\n\nRewrite the draft to be more specific to this actual conversation. Return raw JSON only."
+    if age_block and presentation_mode == "connection":
+        # Age-tuned voice (app/age_voice.py). Only ever non-empty on calm connection reads.
+        user_prompt += "\n\n" + age_block
     if user_side == "mix":
         # Speaker attribution is unknown: the OCR labeled bubbles LEFT:/RIGHT: by position only.
         user_prompt += (
@@ -668,6 +699,7 @@ def interpret_analysis(
     requested_mode: str = "risk",
     use_llm: bool = True,
     user_side: str = "right",
+    user_age_band: str = "unspecified",
 ) -> Dict[str, Any]:
     out = dict(result or {})
     requested_mode = str(requested_mode or "risk").lower().strip()
@@ -687,7 +719,13 @@ def interpret_analysis(
     out["requested_mode"] = requested_mode
     if use_llm and extracted_text:
         out["relationship_type"] = relationship_type
-        enriched = _llm_enrich(result=out, extracted_text=extracted_text, presentation_mode=out.get("presentation_mode", requested_mode), diagnosis=out.get("diagnosis", ""), reasoning=out.get("reasoning", ""), practical_next_steps=out.get("practical_next_steps", ""), accountability=out.get("accountability", ""), user_side=user_side)
+        # Age-tuned voice block: "" unless a band was given AND this is a calm connection read.
+        try:
+            from app.age_voice import enrich_voice_block
+            _age_block = enrich_voice_block(user_age_band, out)
+        except Exception:  # noqa: BLE001 - the feature must never block a read
+            _age_block = ""
+        enriched = _llm_enrich(result=out, extracted_text=extracted_text, presentation_mode=out.get("presentation_mode", requested_mode), diagnosis=out.get("diagnosis", ""), reasoning=out.get("reasoning", ""), practical_next_steps=out.get("practical_next_steps", ""), accountability=out.get("accountability", ""), user_side=user_side, age_block=_age_block)
         out["diagnosis"] = enriched["diagnosis"]
         out["reasoning"] = enriched["reasoning"]
         out["practical_next_steps"] = enriched["practical_next_steps"]

@@ -53,6 +53,12 @@ from app.glossary import build_glossary
 from app.subtle_patterns import build_subtle_patterns
 from app.healthy_patterns import build_healthy_patterns
 from app.trajectory import build_trajectory
+# Age range (optional front-door field; see app/age_voice.py). Pure stdlib module; if it
+# ever fails to import, every read runs exactly as it did before the feature existed.
+try:
+    from app import age_voice as _age_voice
+except Exception:  # noqa: BLE001
+    _age_voice = None
 
 logger = logging.getLogger("vibelenz.main")
 
@@ -245,7 +251,7 @@ async def about(request: Request):
 # Privacy policy (templates/privacy.html). The contact address is env-overridable so it can
 # move to a branded mailbox without a code change.
 PRIVACY_CONTACT_EMAIL = os.environ.get("PRIVACY_CONTACT_EMAIL", "VibeLenz999@gmail.com")
-PRIVACY_EFFECTIVE_DATE = "September 30, 2026"
+PRIVACY_EFFECTIVE_DATE = "December 1, 2026"
 # Terms of Service (templates/terms.html). Effective date is the PUBLISH date, never
 # backdated: bump it here if the deploy slips, and whenever the wording materially changes.
 TERMS_EFFECTIVE_DATE = "November 20, 2026"
@@ -371,6 +377,7 @@ async def analyze_screenshots(
     continue_last: str = Form("false"),
     other_gender: str = Form("unknown"),
     user_side: str = Form("right"),
+    user_age_band: str = Form(""),
 ):
     request_id = str(uuid.uuid4())
     ts = datetime.now(timezone.utc).isoformat()
@@ -382,6 +389,26 @@ async def analyze_screenshots(
     user_side = normalize_user_side(user_side)
     if _raw_side and _raw_side != user_side:
         logger.warning(f"[{request_id}] unrecognised user_side={_raw_side[:20]!r}; treating as mix")
+
+    # Age range (optional; see app/age_voice.py). Missing or unrecognised input is
+    # "unspecified", which is today's behavior. Under 18 stops here: no OCR, no AI call,
+    # nothing stored. The Terms and Privacy Policy say VibeLenz is for adults 18 and older.
+    try:
+        _age_band = _age_voice.normalize_band(user_age_band) if _age_voice else "unspecified"
+    except Exception:  # noqa: BLE001
+        _age_band = "unspecified"
+    if _age_band == "under_18":
+        write_audit_record(
+            request_id=request_id,
+            timestamp_start=timestamp_start,
+            image_count=len(files or []),
+            ocr_char_count=0,
+            result={},
+            degraded=False,
+            error="age_blocked_under_18",
+            age={"band": "under_18", "blocked": True},
+        )
+        return JSONResponse(status_code=403, content=dict(_age_voice.BLOCK_RESPONSE, request_id=request_id))
 
     # Extract UTM params from query string — passed through to DB log for attribution.
     # The frontend must preserve these on the form POST (via hidden fields or JS).
@@ -686,6 +713,9 @@ async def analyze_screenshots(
             context_note=context_note,
             conversation_id=conv_meta["conversation_id"] or None,
         )
+        # 55+ romance-setup floor (raise-only; see app/age_voice.py). Never raises.
+        if _age_voice and _age_band != "unspecified":
+            analysis = _age_voice.apply_age_floor(analysis, _analysis_input, relationship_type, _age_band)
         narrative = await run_in_threadpool(
             interpret_analysis,
             analysis,
@@ -694,6 +724,7 @@ async def analyze_screenshots(
             relationship_type=relationship_type,
             use_llm=True,
             user_side=("right" if use_paste else user_side),
+            user_age_band=_age_band,
         )
         turn_analysis = await run_in_threadpool(
             analyze_turns,
@@ -737,6 +768,7 @@ async def analyze_screenshots(
             payload=dict(analysis, **narrative),
             extracted_text=extracted_text,
             other_gender=other_gender,
+            user_age_band=_age_band,
         )
     except Exception as _reply_err:
         logger.warning(f"[{request_id}] reply generation failed: {_reply_err}")
@@ -863,6 +895,18 @@ async def analyze_screenshots(
         logger.warning(f"[{request_id}] consistency gate skipped: {type(_cg_err).__name__}")
         _consistency_audit = None
 
+    # --- Age range: texting-style notes + safety steps card (see app/age_voice.py) ---
+    # Pure + deterministic. Fail-closed: any error means no card, never a blocked read.
+    payload["user_age_band"] = _age_band
+    if payload.get("age_floor"):
+        # Warmth is what a romance setup runs on: never show it as "what lowers concern".
+        payload["healthy_patterns"] = None
+    try:
+        payload["age_voice"] = _age_voice.build_age_voice(payload, _age_band, extracted_text) if _age_voice else None
+    except Exception as _age_err:  # noqa: BLE001
+        logger.warning(f"[{request_id}] age_voice skipped: {type(_age_err).__name__}")
+        payload["age_voice"] = None
+
     _mark("enrich")
 
     # --- Phase 1 continuity: save this batch frozen + attach continuity fields ---
@@ -971,6 +1015,7 @@ async def analyze_screenshots(
         degraded=bool(payload.get("degraded", False)),
         vie_t=_vie_t_audit,
         consistency=_consistency_audit,
+        age=(_age_voice.audit_view(payload.get("age_voice"), payload.get("age_floor")) if _age_voice else None),
     )
     try:
         from app.llm_util import finalize_llm_context

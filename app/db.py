@@ -76,6 +76,10 @@ def init_db():
             # email_visitors is DELIBERATELY not joined to analyses (see its _SCHEMA note),
             # so there is no visitor identity to authorise against and none is introduced.
             "ALTER TABLE analyses ADD COLUMN IF NOT EXISTS save_token TEXT DEFAULT NULL",
+            # user_age_band: optional front-door age range (app/age_voice.py), e.g. "45-54",
+            # or "unspecified" when skipped. A range, never an exact age or birth date.
+            # Under-18 attempts never reach this table. Disclosed on /privacy.
+            "ALTER TABLE analyses ADD COLUMN IF NOT EXISTS user_age_band TEXT DEFAULT NULL",
         ]:
             try:
                 cur.execute(column_sql)
@@ -210,6 +214,15 @@ def set_llm_call_lane(request_id: str, lane: str) -> None:
             pass
 
 
+_AGE_BANDS_DB = {"18-24", "25-34", "35-44", "45-54", "55-64", "65+", "unspecified"}
+
+
+def _age_band_for_db(band) -> str:
+    """Only a known range or 'unspecified' is ever written. under_18 never gets here
+    (main.py refuses the read first); anything else is stored as 'unspecified'."""
+    return band if isinstance(band, str) and band in _AGE_BANDS_DB else "unspecified"
+
+
 def log_analysis(payload: dict, conversation_text: str = "",
                  utm_source: str = "", utm_medium: str = "", utm_campaign: str = "",
                  analysis_mode: str = ""):
@@ -230,8 +243,8 @@ def log_analysis(payload: dict, conversation_text: str = "",
                 analysis_mode, llm_enriched, llm_error, degraded,
                 user_side, other_gender,
                 utm_source, utm_medium, utm_campaign,
-                save_token
-            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                save_token, user_age_band
+            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (request_id) DO NOTHING
         """, (
             payload.get("request_id"),
@@ -255,6 +268,7 @@ def log_analysis(payload: dict, conversation_text: str = "",
             utm_medium or None,
             utm_campaign or None,
             save_token,
+            _age_band_for_db(payload.get("user_age_band")),
         ))
         inserted = cur.rowcount
         conn.commit()
