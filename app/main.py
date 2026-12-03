@@ -296,6 +296,21 @@ async def health():
     return {"status": "ok"}
 
 
+def _fail_closed_message(kind: str, request_id: str) -> str:
+    """Plain-language text for a fail-closed 503. The home page shows `message`
+    to the user; `error` and `reason` stay as they were for logs and API callers.
+    The short ref lets a user quote the read so its audit line can be found."""
+    lead = {
+        "ocr": ("We couldn't read your screenshots just now. That's a problem on our end, "
+                "not with your images, and nothing was analyzed."),
+        "analysis": ("We couldn't finish this read just now. That's a problem on our end, "
+                     "not with your screenshots, and nothing was analyzed."),
+        "integrity": ("We stopped this read before showing you a result we couldn't stand "
+                      "behind. Nothing was analyzed."),
+    }[kind]
+    return f"{lead} Please try again in a few minutes. (Ref: {str(request_id)[:8]})"
+
+
 @app.get("/health/llm")
 async def health_llm():
     """Is the AI path serving reads? 503 unless ok, so an uptime monitor can alert.
@@ -634,6 +649,7 @@ async def analyze_screenshots(
             status_code=503,
             content={
                 "error": "fail_closed",
+                "message": _fail_closed_message("ocr", request_id),
                 "reason": (
                     "We could not read your screenshots just now. This is a fault on our "
                     "side, not a problem with your images, and nothing was analysed. "
@@ -752,6 +768,7 @@ async def analyze_screenshots(
             status_code=503,
             content={
                 "error": "fail_closed",
+                "message": _fail_closed_message("analysis", request_id),
                 "reason": "Analysis engine failed. System blocked.",
                 "request_id": request_id,
                 "degradation_state": DegradationState.FAIL_CLOSED.value,
@@ -803,6 +820,7 @@ async def analyze_screenshots(
             status_code=503,
             content={
                 "error": "fail_closed",
+                "message": _fail_closed_message("integrity", request_id),
                 "reason": "System integrity check failed. Analysis blocked.",
                 "degradation_state": DegradationState.FAIL_CLOSED.value,
                 "degradation_reasons": assessment.reasons,
